@@ -132,6 +132,25 @@ class MiniMaxVLAttention(nn.Module):
             enforce_enable=True, enable_fp32_compute=True
         )
 
+    def _apply_rope_partial(
+        self,
+        qk: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> torch.Tensor:
+        # The HPU/native ``ApplyRotaryEmb`` (forward_static) splits the FULL
+        # head_dim in half, so it only supports full rotary
+        # (rot_dim == head_dim). MiniMax-M3 vision uses PARTIAL rotary
+        # (rot_dim = 2 * cos.shape[-1] < head_dim), so cos/sin are narrower than
+        # head_dim//2 and the full split would broadcast-mismatch (the CUDA
+        # flash-attn path handles this internally, the native path does not).
+        # Rotate only the first ``rot_dim`` dims and pass the tail through.
+        rot_dim = cos.shape[-1] * 2
+        if rot_dim >= qk.shape[-1]:
+            return self.apply_rotary_emb(qk, cos, sin)
+        qk_rot = self.apply_rotary_emb(qk[..., :rot_dim].contiguous(), cos, sin)
+        return torch.cat((qk_rot, qk[..., rot_dim:]), dim=-1)
+
     def _apply_rotary_emb(
         self,
         qk_reshaped: torch.Tensor,
@@ -146,7 +165,7 @@ class MiniMaxVLAttention(nn.Module):
         # the per-segment path below is ROCm-only and never touches the
         # NVIDIA/CUDA code path.
         if not current_platform.is_rocm() or rotary_segment_lengths is None:
-            return self.apply_rotary_emb(qk_reshaped, rotary_cos, rotary_sin)
+            return self._apply_rope_partial(qk_reshaped, rotary_cos, rotary_sin)
 
         # ROCm only: the HIP flash-attn Triton rotary kernel fails with
         # hipErrorInvalidValue once grid.y = cdiv(seqlen, BLOCK_M) exceeds
@@ -162,14 +181,14 @@ class MiniMaxVLAttention(nn.Module):
         block_m = 8 if rotary_dim <= 128 else 4
         hip_rotary_max_seqlen = _HIP_MAX_GRID_DIM_Y * block_m
         if seq_len <= hip_rotary_max_seqlen or len(rotary_segment_lengths) <= 1:
-            return self.apply_rotary_emb(qk_reshaped, rotary_cos, rotary_sin)
+            return self._apply_rope_partial(qk_reshaped, rotary_cos, rotary_sin)
 
         qk_segments = qk_reshaped.split(rotary_segment_lengths, dim=1)
         cos_segments = rotary_cos.split(rotary_segment_lengths, dim=0)
         sin_segments = rotary_sin.split(rotary_segment_lengths, dim=0)
         return torch.cat(
             [
-                self.apply_rotary_emb(qk_s, cos_s, sin_s)
+                self._apply_rope_partial(qk_s, cos_s, sin_s)
                 for qk_s, cos_s, sin_s in zip(qk_segments, cos_segments, sin_segments)
             ],
             dim=1,

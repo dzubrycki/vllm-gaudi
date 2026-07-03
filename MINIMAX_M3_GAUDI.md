@@ -83,6 +83,14 @@ tower (`minimax_m3_vision.py`) and delegates text generation to the registered
 embedding-merging variant) is inherited from `SupportsMultiModal` and routed via
 `get_language_model()`.
 
+HPU partial-rotary fix: MiniMax-M3's vision encoder uses *partial* rotary
+(`rot_dim = 78 < head_dim = 80`). The upstream `ApplyRotaryEmb` native path
+(used on HPU) splits the full `head_dim` in half, which broadcast-mismatches the
+narrower cos/sin (the CUDA flash-attn path handles partial rotary internally,
+the native path does not) and crashes HPU graph compilation with a dynamo
+fake-tensor error. `minimax_m3_vision.py` therefore rotates only the first
+`rot_dim` dims and passes the tail through (`_apply_rope_partial`).
+
 ### MoE activation fix (`hpu_fused_moe.py`)
 
 The Habana fused MoE kernel `torch.ops.hpu.mixture_of_experts` only supports
@@ -119,6 +127,9 @@ On 8x Gaudi 3 (`vllm 0.24.0+empty`, `vllm_gaudi @ d37c5997`), with real weights:
 - 795 GiB checkpoint loads across all 8 TP workers; HPU warmup completes;
   `Application startup complete`.
 - `/v1/completions` with `"The capital of France is"` returns `" Paris. ..."`.
+- Multimodal (image) VQA validated: given a photo of the Statue of Liberty, the
+  model answers "The Statue of Liberty stands on Liberty Island with the
+  Manhattan skyline behind it." (correct landmark + background).
 
 ### Accuracy (GSM8K, 5-shot)
 
