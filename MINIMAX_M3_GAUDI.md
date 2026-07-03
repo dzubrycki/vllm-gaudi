@@ -131,6 +131,28 @@ On 8x Gaudi 3 (`vllm 0.24.0+empty`, `vllm_gaudi @ d37c5997`), with real weights:
   model answers "The Statue of Liberty stands on Liberty Island with the
   Manhattan skyline behind it." (correct landmark + background).
 
+### Multimodal accuracy (MMMU_Pro, standard 10-option)
+
+Ran via `lmms-eval` (`openai` chat backend) against the live server:
+
+```bash
+OPENAI_API_KEY=EMPTY python -m lmms_eval --model openai \
+  --model_args model_version=MiniMaxAI/MiniMax-M3,base_url=http://localhost:8000/v1 \
+  --tasks mmmu_pro_standard --limit 20 --batch_size 1
+```
+
+| Task | n-shot | Metric | Value |
+| --- | -----: | --- | ----: |
+| mmmu_pro_standard (10-option) | 0 | mmmu_acc | 0.70 (14/20) |
+
+On a 20-sample smoke subset, `mmmu_acc = 0.70` is consistent with the official
+MMMU-Pro Standard-10 score of 78.1 (well within noise for n=20), confirming the
+HPU multimodal path reasons correctly over images. Throughput was ~1.36 tok/s
+(the correctness-first unfused-MoE + vision path; not a perf-tuned number).
+Note: `lmms-eval` from PyPI ships without several `_default_template_*yaml`
+include files, so its non-mmmu tasks must be disabled or it is installed from
+source before `mmmu_pro_standard` will load.
+
 ### Accuracy (GSM8K, 5-shot)
 
 Ran against the live server via `lm-eval` (`local-completions` backend, greedy):
