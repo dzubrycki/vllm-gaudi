@@ -37,6 +37,79 @@ def _normalize_moe_activation(activation):
     return activation.value if isinstance(activation, Enum) else activation
 
 
+# Activation string used by MiniMax-M3 experts. The Habana fused-MoE kernel
+# (torch.ops.hpu.mixture_of_experts) only supports silu/gelu, so this
+# activation is computed unfused in PyTorch instead (see _unfused_swigluoai_moe).
+_SWIGLU_OAI_ACTIVATION = "swigluoai_uninterleave"
+
+
+def _swiglu_oai(gate_up: torch.Tensor, alpha: float, beta: float, limit: float | None) -> torch.Tensor:
+    """SwiGLU-OAI on a split-layout ``[*, 2I]`` tensor -> ``[*, I]``.
+
+    gate = first half, up = second half::
+
+        gate = clamp(gate, max=limit); up = clamp(up, -limit, +limit)
+        out  = gate * sigmoid(alpha * gate) * (up + beta)
+
+    Computed in fp32 for accuracy, cast back to the input dtype. Mirrors
+    ``vllm_gaudi.models.minimax_m3_sparse.swiglu_oai``.
+    """
+    gate, up = gate_up.chunk(2, dim=-1)
+    g = gate.float()
+    u = up.float()
+    if limit is not None:
+        g = g.clamp(max=limit)
+        u = u.clamp(min=-limit, max=limit)
+    out = g * torch.sigmoid(alpha * g) * (u + beta)
+    return out.to(gate_up.dtype)
+
+
+def _unfused_swigluoai_moe(
+    moe_op,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    alpha: float,
+    beta: float,
+    limit: float | None,
+) -> torch.Tensor:
+    """Unfused expert MLP with SwiGLU-OAI activation for MiniMax-M3 on HPU.
+
+    Replaces a single ``moe_op(x, topk_ids, topk_weights, activation=...)`` fused
+    call for the ``swigluoai_uninterleave`` activation (unsupported by the Habana
+    MoE kernel). Returns the same per-rank (pre-all-reduce) partial as the fused
+    op, so the surrounding MoERunner reduction/combine pipeline is unchanged.
+
+    A dense per-expert pass (every token through every local expert, masked by
+    the routing weight) is used deliberately to keep static shapes, which the
+    HPU graph compiler requires -- data-dependent gather/indexing would produce
+    dynamic shapes. This is correctness-first and slower than the fused kernel.
+
+    Args:
+        moe_op: the ``VllmMixtureOfExpertsOp`` holding per-expert weight views
+            (``w13_list[e].weight`` [2*I_local, H], ``w2_list[e].weight``
+            [H, I_local]) and the local expert range [experts_min, experts_max].
+        x: [T, H] flattened activations.
+        topk_ids: [T, K] selected (global) expert ids.
+        topk_weights: [T, K] routing weights.
+    """
+    experts_min = moe_op.experts_min
+    out = torch.zeros_like(x)
+    tw = topk_weights.to(torch.float32)
+    for local_e in range(moe_op.num_experts):
+        gid = experts_min + local_e
+        # Per-token routing weight for this expert (0 where not selected).
+        w = (tw * (topk_ids == gid).to(torch.float32)).sum(dim=-1, keepdim=True)
+        w13 = moe_op.w13_list[local_e].weight  # [2*I_local, H]
+        w2 = moe_op.w2_list[local_e].weight    # [H, I_local]
+        gate_up = torch.matmul(x, w13.t())     # [T, 2*I_local]
+        act = _swiglu_oai(gate_up, alpha, beta, limit)  # [T, I_local]
+        ye = torch.matmul(act, w2.t())         # [T, H] per-rank partial
+        out = out + w.to(out.dtype) * ye
+    return out
+
+
 def model_has_quant_config() -> bool:
     """Whether the active model runs with a MoE quantization config.
 
@@ -111,6 +184,19 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         if (vllm_config is not None and vllm_config.model_config is not None
                 and vllm_config.model_config.hf_config is not None):
             self.model_type = vllm_config.model_config.hf_config.model_type
+
+        # SwiGLU-OAI activation params (MiniMax-M3). Cached here (config context
+        # active) and read on the forward hot path when the fused kernel cannot
+        # provide the activation. Falls back to the MiniMax-M3 defaults.
+        tc = None
+        if vllm_config is not None and vllm_config.model_config is not None:
+            tc = getattr(vllm_config.model_config, "hf_text_config", None)
+            if tc is None:
+                tc = vllm_config.model_config.hf_config
+        self.swiglu_alpha = float(getattr(tc, "swiglu_alpha", 1.702))
+        self.swiglu_beta = float(getattr(tc, "swiglu_beta", 1.0))
+        _limit = getattr(tc, "swiglu_limit", 7.0)
+        self.swiglu_limit = None if _limit is None else float(_limit)
 
     def _select_monolithic(self) -> Callable:
         """Overriding base method"""
@@ -205,13 +291,26 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         topk_ids = topk_ids.view(-1, topk_ids.shape[-1])
         topk_weights = topk_weights.view(-1, topk_weights.shape[-1])
 
-        output = layer.moe_op(
-            x,
-            topk_ids,
-            topk_weights,
-            permuted_weights=True,
-            activation=_normalize_moe_activation(layer.activation),
-        )
+        activation = _normalize_moe_activation(layer.activation)
+        if activation == _SWIGLU_OAI_ACTIVATION:
+            # Habana fused MoE lacks SwiGLU-OAI; compute the experts unfused.
+            output = _unfused_swigluoai_moe(
+                layer.moe_op,
+                x,
+                topk_ids,
+                topk_weights,
+                alpha=self.swiglu_alpha,
+                beta=self.swiglu_beta,
+                limit=self.swiglu_limit,
+            )
+        else:
+            output = layer.moe_op(
+                x,
+                topk_ids,
+                topk_weights,
+                permuted_weights=True,
+                activation=activation,
+            )
         if layer.moe_config.dp_size > 1:
             return output.view(*(output.size(0), *input_shape[1:]))
         else:
@@ -271,13 +370,26 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 activation=_normalize_moe_activation(layer.activation),
             ).view(*input_shape)
 
-        output = layer.moe_op(
-            x,
-            topk_ids,
-            topk_weights,
-            permuted_weights=True,
-            activation=_normalize_moe_activation(layer.activation),
-        )
+        activation = _normalize_moe_activation(layer.activation)
+        if activation == _SWIGLU_OAI_ACTIVATION:
+            # Habana fused MoE lacks SwiGLU-OAI; compute the experts unfused.
+            output = _unfused_swigluoai_moe(
+                layer.moe_op,
+                x,
+                topk_ids,
+                topk_weights,
+                alpha=self.swiglu_alpha,
+                beta=self.swiglu_beta,
+                limit=self.swiglu_limit,
+            )
+        else:
+            output = layer.moe_op(
+                x,
+                topk_ids,
+                topk_weights,
+                permuted_weights=True,
+                activation=activation,
+            )
         if layer.moe_config.dp_size > 1:
             return output.view(*(output.size(0), *input_shape[1:]))
         else:
