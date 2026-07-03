@@ -120,6 +120,27 @@ On 8x Gaudi 3 (`vllm 0.24.0+empty`, `vllm_gaudi @ d37c5997`), with real weights:
   `Application startup complete`.
 - `/v1/completions` with `"The capital of France is"` returns `" Paris. ..."`.
 
+### Accuracy (GSM8K, 5-shot)
+
+Ran against the live server via `lm-eval` (`local-completions` backend, greedy):
+
+```bash
+pip install "lm_eval[api]"
+lm_eval --model local-completions \
+  --model_args model=MiniMaxAI/MiniMax-M3,base_url=http://localhost:8000/v1/completions,num_concurrent=16,max_retries=3,tokenized_requests=False \
+  --tasks gsm8k --num_fewshot 5 --limit 50 --batch_size 16
+```
+
+| Task  | n-shot | Filter           | Metric      | Value |
+| ----- | -----: | ---------------- | ----------- | ----: |
+| gsm8k |      5 | flexible-extract | exact_match | 0.86 (+/- 0.0496) |
+| gsm8k |      5 | strict-match     | exact_match | 0.86 (+/- 0.0496) |
+
+86% exact-match on a 50-sample GSM8K subset confirms the port produces correct
+reasoning outputs (not just coherent text). Note: `--limit 50` is a small
+sanity subset (not a full-suite score), and the model ran with dense attention +
+the unfused SwiGLU-OAI MoE.
+
 ## Known limitations / follow-ups
 
 - **Performance**: `_unfused_swigluoai_moe` is a correctness-first dense
